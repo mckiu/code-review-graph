@@ -85,6 +85,91 @@ class TestServeCommand:
         )
 
 
+class TestToolCommand:
+    def test_tool_list_prints_aliases(self, capsys):
+        argv = ["code-review-graph", "tool", "list"]
+
+        with patch.object(sys, "argv", argv):
+            cli.main()
+
+        output = capsys.readouterr().out
+        assert "query_graph\t(query_graph_tool)" in output
+
+    def test_tool_describe_prints_signature_and_doc(self, capsys):
+        argv = ["code-review-graph", "tool", "describe", "query_graph"]
+
+        with patch.object(sys, "argv", argv):
+            cli.main()
+
+        output = capsys.readouterr().out
+        assert "query_graph_tool" in output
+        assert "Run a predefined graph query" in output
+
+    def test_tool_invokes_sync_wrapper_with_repo(self, capsys):
+        argv = [
+            "code-review-graph",
+            "tool",
+            "query_graph",
+            "--repo",
+            "repo-root",
+            "--json",
+            '{"pattern": "callers_of", "target": "foo"}',
+        ]
+        calls = []
+
+        def fake_query_graph(pattern, target, repo_root=None):
+            calls.append(
+                {
+                    "pattern": pattern,
+                    "target": target,
+                    "repo_root": repo_root,
+                }
+            )
+            return {"status": "ok", "pattern": pattern, "target": target}
+
+        with patch.object(sys, "argv", argv):
+            with patch("code_review_graph.main.query_graph_tool", fake_query_graph):
+                cli.main()
+
+        assert calls == [
+            {"pattern": "callers_of", "target": "foo", "repo_root": "repo-root"}
+        ]
+        result = json.loads(capsys.readouterr().out)
+        assert result == {"status": "ok", "pattern": "callers_of", "target": "foo"}
+
+    def test_tool_invokes_async_wrapper(self, capsys):
+        argv = [
+            "code-review-graph",
+            "tool",
+            "build_or_update_graph",
+            "--repo",
+            "repo-root",
+            "--json",
+            '{"full_rebuild": true}',
+        ]
+        calls = []
+
+        async def fake_build_or_update_graph(full_rebuild=False, repo_root=None):
+            calls.append(
+                {
+                    "full_rebuild": full_rebuild,
+                    "repo_root": repo_root,
+                }
+            )
+            return {"status": "ok", "full_rebuild": full_rebuild}
+
+        with patch.object(sys, "argv", argv):
+            with patch(
+                "code_review_graph.main.build_or_update_graph_tool",
+                fake_build_or_update_graph,
+            ):
+                cli.main()
+
+        assert calls == [{"full_rebuild": True, "repo_root": "repo-root"}]
+        result = json.loads(capsys.readouterr().out)
+        assert result == {"status": "ok", "full_rebuild": True}
+
+
 class TestWatchInteraction:
     def test_watch_exits_when_lock_is_held(self):
         argv = ["code-review-graph", "watch", "--repo", "repo-root"]

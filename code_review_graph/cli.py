@@ -37,6 +37,8 @@ if sys.version_info < (3, 10):
     sys.exit(1)
 
 import argparse
+import asyncio
+import inspect
 import json
 import logging
 import os
@@ -121,6 +123,7 @@ def _print_banner() -> None:
     {g}register{r}    Register a repository in the multi-repo registry
     {g}unregister{r}  Remove a repository from the registry
     {g}repos{r}       List registered repositories
+    {g}tool{r}        Run MCP tools locally from the CLI
     {g}postprocess{r} Run post-processing {d}(flows, communities, FTS){r}
     {g}daemon{r}      Multi-repo watch daemon management
     {g}eval{r}        Run evaluation benchmarks
@@ -346,6 +349,119 @@ def _handle_data_dir_option(args, repo_root: Path) -> None:
         except Exception as exc:
             logging.error(f"Failed to set data directory: {exc}")
             sys.exit(1)
+
+
+def _iter_cli_tools() -> list[tuple[str, str, object]]:
+    """Return MCP tools exposed for local CLI execution."""
+    from . import main as crg_main
+
+    tools: list[tuple[str, str, object]] = []
+    for name, value in inspect.getmembers(crg_main):
+        if not name.endswith("_tool"):
+            continue
+        if not callable(value) and not hasattr(value, "fn"):
+            continue
+        tools.append((name, name[:-5], value))
+    return tools
+
+
+def _resolve_cli_tool(name: str) -> tuple[str, object]:
+    """Resolve a CLI tool name to its registered callable wrapper."""
+    tools_by_name: dict[str, tuple[str, object]] = {}
+    all_tools = _iter_cli_tools()
+    for canonical, alias, value in all_tools:
+        tools_by_name[canonical] = (canonical, value)
+        tools_by_name[alias] = (canonical, value)
+
+    if name not in tools_by_name:
+        available = ", ".join(sorted({alias for _, alias, _ in all_tools}))
+        raise ValueError(f"Unknown tool '{name}'. Available tools: {available}")
+
+    return tools_by_name[name]
+
+
+def _tool_impl(tool: object) -> object:
+    """Return the underlying Python callable for a registered tool."""
+    return getattr(tool, "fn", tool)
+
+
+def _tool_signature_text(fn: object) -> str:
+    """Render a compact signature string for help output."""
+    return f"{fn.__name__}{inspect.signature(fn)}"
+
+
+def _load_tool_args(raw_args: str | None, args_file: str | None) -> dict:
+    """Parse a JSON object for local tool invocation."""
+    if raw_args and args_file:
+        raise ValueError("Use only one of --json or --args-file")
+
+    raw = raw_args
+    if args_file:
+        raw = Path(args_file).read_text(encoding="utf-8")
+
+    if not raw:
+        return {}
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON arguments: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+
+    return parsed
+
+
+def _describe_cli_tool(tool_name: str) -> None:
+    """Print signature and docstring for a local CLI tool."""
+    canonical, tool = _resolve_cli_tool(tool_name)
+    fn = _tool_impl(tool)
+    doc = inspect.getdoc(fn) or "No documentation available."
+    print(canonical)
+    print(_tool_signature_text(fn))
+    print()
+    print(doc)
+
+
+def _invoke_cli_tool(tool_name: str, payload: dict, repo_root: str | None = None) -> object:
+    """Invoke a local CLI tool, awaiting async wrappers when needed."""
+    canonical, tool = _resolve_cli_tool(tool_name)
+    fn = _tool_impl(tool)
+    signature = inspect.signature(fn)
+
+    kwargs = dict(payload)
+    if repo_root is not None and "repo_root" in signature.parameters and "repo_root" not in kwargs:
+        kwargs["repo_root"] = repo_root
+
+    try:
+        bound = signature.bind_partial(**kwargs)
+    except TypeError as exc:
+        raise ValueError(f"Invalid arguments for {canonical}: {exc}") from exc
+
+    result = fn(*bound.args, **bound.kwargs)
+    if inspect.isawaitable(result):
+        return asyncio.run(result)
+    return result
+
+
+def _handle_tool_command(args: argparse.Namespace) -> None:
+    """Run a graph tool locally from the CLI."""
+    if args.tool_name == "list":
+        for canonical, alias, _ in sorted(_iter_cli_tools()):
+            print(f"{alias}\t({canonical})")
+        return
+
+    if args.tool_name == "describe":
+        if not args.describe_target:
+            raise ValueError("'tool describe' requires a tool name")
+        _describe_cli_tool(args.describe_target)
+        return
+
+    payload = _load_tool_args(args.json_args, args.args_file)
+    result = _invoke_cli_tool(args.tool_name, payload, repo_root=args.repo)
+    indent = None if args.compact else 2
+    print(json.dumps(result, indent=indent, default=str))
 
 
 def main() -> None:
@@ -607,6 +723,35 @@ def main() -> None:
     # repos
     sub.add_parser("repos", help="List registered repositories")
 
+    # tool
+    tool_cmd = sub.add_parser("tool", help="Run an MCP tool locally")
+    tool_cmd.add_argument(
+        "tool_name",
+        help="Tool name to run, or 'list' / 'describe'",
+    )
+    tool_cmd.add_argument(
+        "describe_target",
+        nargs="?",
+        help="Tool name when using 'tool describe <name>'",
+    )
+    tool_cmd.add_argument("--repo", default=None, help="Repository root to pass to tool calls")
+    tool_cmd.add_argument(
+        "--json",
+        dest="json_args",
+        default=None,
+        help="JSON object with tool arguments",
+    )
+    tool_cmd.add_argument(
+        "--args-file",
+        default=None,
+        help="Path to a JSON file with tool arguments",
+    )
+    tool_cmd.add_argument(
+        "--compact",
+        action="store_true",
+        help="Print compact JSON without indentation",
+    )
+
     # eval
     eval_cmd = sub.add_parser("eval", help="Run evaluation benchmarks")
     eval_cmd.add_argument(
@@ -866,6 +1011,14 @@ def main() -> None:
             )
             print(f"\nCompleted {len(results)} benchmark(s).")
             print("Run 'code-review-graph eval --report' to generate tables.")
+        return
+
+    if args.command == "tool":
+        try:
+            _handle_tool_command(args)
+        except (OSError, TypeError, ValueError) as exc:
+            logging.error(str(exc))
+            sys.exit(1)
         return
 
     if args.command in ("init", "install"):
